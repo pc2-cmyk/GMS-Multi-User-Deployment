@@ -1,0 +1,393 @@
+import React, { useEffect, useState } from 'react';
+import { calculateEntryScore } from './scoring.js';
+import './style.css';
+
+const categories = ['Daily Task', 'Assign by BM Sir', 'LM Sir', 'Other'];
+const cycles = ['Cycle 1 (Mon–Wed)', 'Cycle 2 (Thu–Sat)'];
+const calendarPeriods = ['Daily', 'Weekly', 'Monthly', 'Yearly'];
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const round = value => Number(value.toFixed(2));
+
+function startOf(period, end) {
+  if (period === 'Daily') return end;
+  if (period === 'Yearly') return end.slice(0, 4) + '-01-01';
+  if (period === 'Monthly') return end.slice(0, 7) + '-01';
+  const date = new Date(end + 'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date.toISOString().slice(0, 10);
+}
+
+function periodRange(period, date) {
+  if (!date) return ['', ''];
+  const from = startOf(period, date);
+  if (period === 'Daily') return [from, from];
+  const end = new Date(from + 'T00:00:00Z');
+  if (period === 'Weekly') end.setUTCDate(end.getUTCDate() + 6);
+  if (period === 'Monthly') end.setUTCMonth(end.getUTCMonth() + 1, 0);
+  if (period === 'Yearly') end.setUTCMonth(11, 31);
+  return [from, end.toISOString().slice(0, 10)];
+}
+
+async function api(path, method = 'GET', value) {
+  const response = await fetch('/api/' + path, {
+    method,
+    ...(value && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) })
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Request failed.');
+  return data;
+}
+
+function Input({ label, ...props }) {
+  return <label>{label}<input required {...props} /></label>;
+}
+
+function Select({ label, children, ...props }) {
+  return <label>{label}<select required {...props}>{children}</select></label>;
+}
+
+function Form({ children, action, submit = 'Save', className = '', clear = false }) {
+  const [success, setSuccess] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function save(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setSuccess(false);
+    try {
+      await action(Object.fromEntries(new FormData(form)));
+      if (clear) form.reset();
+      setSuccess(true);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <form onSubmit={save} className={className}>
+    <fieldset disabled={busy}>{children}<button>{busy ? 'Saving…' : submit}</button></fieldset>
+    {success && <p role="status">Saved.</p>}
+    {error && <p role="alert" className="error">{error}</p>}
+  </form>;
+}
+
+function Login({ user, setUser, logout }) {
+  return <section className="login panel">
+    <h1>{user ? 'Change your password' : 'Sign in to GMS'}</h1>
+    <Form submit={user ? 'Set password' : 'Sign in'} action={async data =>
+      setUser(await api(user ? 'password' : 'login', 'POST', data))}>
+      {user ? <>
+        <Input label="Current password" name="current" type="password" autoComplete="current-password" />
+        <Input label="New password" name="next" type="password" minLength={12} maxLength={128} autoComplete="new-password" />
+      </> : <>
+        <Input label="Email ID" name="email" type="email" autoComplete="username" />
+        <Input label="Password" name="password" type="password" autoComplete="current-password" />
+      </>}
+    </Form>
+    {user && <button className="secondary" onClick={logout}>Sign out</button>}
+  </section>;
+}
+
+function EmployeeSelect({ people }) {
+  return <Select label="Employee" name="userId" defaultValue="">
+    <option value="" disabled>Select employee</option>
+    {people.map(person => <option key={person.id} value={person.id}>{person.name} · {person.email}</option>)}
+  </Select>;
+}
+
+function TaskForm({ people, task, refresh }) {
+  return <Form className="grid-form" clear={!task} submit={task ? 'Save assignment' : 'Assign task'} action={async data => {
+    await api(task ? 'tasks/' + task.id : 'tasks', task ? 'PATCH' : 'POST', {
+      ...data, revision: task?.revision, userId: Number(data.userId), maxPoints: Number(data.maxPoints),
+      allowedMins: Number(data.allowedMins), received: Number(data.received)
+    });
+    refresh();
+  }}>
+    {!task && <EmployeeSelect people={people} />}
+    <Input label="Task date" name="taskDate" type="date" defaultValue={task?.taskDate || today()} />
+    <Input label="Task name" name="taskName" defaultValue={task?.taskName} maxLength={200} />
+    <Select label="Category" name="taskType" defaultValue={task?.taskType}>
+      {categories.map(category => <option key={category}>{category}</option>)}
+    </Select>
+    <Input label="Received quantity" name="received" type="number" min="0" step="any" defaultValue={task?.received ?? 1} />
+    <Input label="Max points" name="maxPoints" type="number" min="0" step="any" defaultValue={task?.maxPoints ?? 20} />
+    <Input label="Allowed minutes" name="allowedMins" type="number" min="1" step="any" defaultValue={task?.allowedMins ?? 60} />
+  </Form>;
+}
+
+function AuditForm({ people, refresh }) {
+  return <Form className="grid-form" clear submit="Record deduction" action={async data => {
+    await api('audits', 'POST', { ...data, userId: Number(data.userId), penaltyPoints: Number(data.penaltyPoints) });
+    refresh();
+  }}>
+    <EmployeeSelect people={people} />
+    <Input label="Audit date" name="auditDate" type="date" defaultValue={today()} />
+    <Select label="Audit cycle" name="cycle">{cycles.map(cycle => <option key={cycle}>{cycle}</option>)}</Select>
+    <Input label="Deduction points" name="penaltyPoints" type="number" min="0.01" step="any" />
+    <Input label="Mistake description" name="description" maxLength={2000} />
+  </Form>;
+}
+
+function PeopleForms({ people, refresh }) {
+  return <>
+    <h3>Create a login</h3>
+    <Form className="grid-form" clear submit="Create account" action={async data => { await api('accounts', 'POST', data); refresh(); }}>
+      <Input label="Full name" name="name" maxLength={200} />
+      <Select label="Role" name="role"><option>Employee</option><option>Admin</option></Select>
+      <Input label="Email ID" name="email" type="email" />
+      <Input label="Temporary password" name="password" type="password" minLength={12} maxLength={128} autoComplete="new-password" />
+    </Form>
+    {!!people.length && <>
+      <h3>Reset employee password</h3>
+      <Form className="grid-form" clear submit="Reset password" action={async ({ userId, password }) => {
+        await api('employees/' + userId + '/password', 'PATCH', { password });
+        refresh();
+      }}>
+        <EmployeeSelect people={people} />
+        <Input label="New temporary password" name="password" type="password" minLength={12} maxLength={128} autoComplete="new-password" />
+      </Form>
+    </>}
+  </>;
+}
+
+function ProgressForm({ task, refresh }) {
+  return <Form className="grid-form" submit="Save progress" action={async data => {
+    await api('tasks/' + task.id + '/progress', 'PATCH', {
+      ...data, revision: task.revision, done: Number(data.done), actualMins: Number(data.actualMins)
+    });
+    refresh();
+  }}>
+    <Input label="Done quantity" name="done" type="number" min="0" max={task.received} step="any" defaultValue={task.done} />
+    <Input label="Actual minutes" name="actualMins" type="number" min="0" step="any" defaultValue={task.actualMins} />
+    <Input label="Completion date (optional)" name="completionDate" type="date" required={false} min={task.taskDate} defaultValue={task.completionDate} />
+    <Input label="Work start (optional)" name="shiftStart" type="time" required={false} defaultValue={task.shiftStart} />
+    <Input label="Work end (optional)" name="shiftEnd" type="time" required={false} defaultValue={task.shiftEnd} />
+    <Input label="Remarks" name="remarks" required={false} maxLength={2000} defaultValue={task.remarks} />
+  </Form>;
+}
+
+function status(task) {
+  if (!task.updatedAt) return 'Pending update';
+  if (!task.received) return 'Excluded';
+  return task.done >= task.received ? 'Completed' : 'In progress';
+}
+
+function summary(tasks, audits) {
+  let max = 0;
+  let earned = 0;
+  let updated = 0;
+  for (const task of tasks) {
+    if (!task.updatedAt) continue;
+    updated++;
+    const score = calculateEntryScore(task);
+    if (!score.excluded) max += task.maxPoints;
+    earned += score.netPoints;
+  }
+  const deduction = round(audits.reduce((sum, audit) => sum + audit.penaltyPoints, 0));
+  const net = round(Math.max(0, earned - deduction));
+  return { max: round(max), net, deduction, updated, percent: max ? round(net / max * 100) : null };
+}
+const pct = value => value === null ? '—' : value + '%';
+
+function Reports({ data, from, to }) {
+  if (!data.people.length) return <p>Create an employee account to begin.</p>;
+  const grouped = new Map(data.people.map(person => [person.id, { person, tasks: [], audits: [] }]));
+  for (const task of data.tasks) grouped.get(task.userId)?.tasks.push(task);
+  for (const audit of data.audits) grouped.get(audit.userId)?.audits.push(audit);
+  const rows = [...grouped.values()].map(({ person, tasks, audits }) => ({
+    ...person, count: tasks.length, ...summary(tasks, audits)
+  }));
+  const scale = Math.max(1, ...rows.map(row => row.max));
+  return <section className="panel">
+    <h2>Team performance</h2>
+    <p className="muted">Performance uses submitted tasks. The Updates column shows how many assigned tasks have been updated.</p>
+    <figure className="points-chart">
+      <figcaption>Earned points by employee</figcaption>
+      <ul>
+        {rows.map(row => <li key={row.id}>
+          <span>{row.name}</span>
+          <div className="points-track" aria-hidden="true">
+            <div className="points-available" style={{ width: (row.max / scale * 100) + '%' }} />
+            <div className="points-earned" style={{ width: (row.net / scale * 100) + '%' }} />
+          </div>
+          <span>{row.net} / {row.max} pts</span>
+        </li>)}
+      </ul>
+      <p className="muted"><span className="chart-key earned-key" /> Earned <span className="chart-key available-key" /> Eligible maximum</p>
+    </figure>
+    <div className="table-wrap"><table>
+      <thead><tr><th>Employee</th><th>Updates</th><th>Net / Max</th><th>Audit deduction</th><th>Performance</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row.id}>
+        <td><a href={'?' + new URLSearchParams({ employee: row.id, from, to })} target="_blank" rel="noopener">{row.name} ↗</a><small>{row.email}</small></td>
+        <td>{row.updated} / {row.count}</td><td>{row.net} / {row.max}</td><td>{row.deduction}</td>
+        <td className="performance"><strong>{pct(row.percent)}</strong><meter min="0" max="100" value={row.percent ?? 0} aria-label={row.name + ' performance'} /></td>
+      </tr>)}</tbody>
+    </table></div>
+  </section>;
+}
+
+function exportCsv(tasks, people) {
+  const names = new Map(people.map(person => [person.id, person.email]));
+  const rows = [['Email', 'Task date', 'Completion date', 'Category', 'Task', 'Received', 'Done',
+    'Max points', 'Allowed minutes', 'Actual minutes', 'Work start', 'Work end', 'Base points', 'Time penalty', 'Net points', 'Status', 'Remarks']];
+  for (const task of tasks) {
+    const score = calculateEntryScore(task);
+    rows.push([names.get(task.userId), task.taskDate, task.completionDate, task.taskType, task.taskName,
+      task.received, task.done, task.maxPoints, task.allowedMins, task.actualMins, task.shiftStart, task.shiftEnd, score.baseEarned,
+      score.timePenalty, score.netPoints, status(task), task.remarks]);
+  }
+  const csv = rows.map(row => row.map(value => {
+    const plain = String(value ?? '');
+    const safe = /^[\s]*[=+@-]|^[\t\r\n]/.test(plain) ? "'" + plain : plain;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
+  const link = Object.assign(document.createElement('a'), { href: url, download: 'gms-master-sheet.csv' });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function TaskList({ data, admin, refresh }) {
+  const names = new Map(data.people.map(person => [person.id, person.name]));
+  return <section className="panel">
+    <div className="section-heading"><h2>{admin ? 'Master sheet' : 'My assigned tasks'}</h2>
+      {!!data.tasks.length && <button className="secondary" onClick={() => exportCsv(data.tasks, data.people)}>Export CSV</button>}
+    </div>
+    {!data.tasks.length && <p>No tasks in this period.</p>}
+    {data.tasks.map(task => {
+      const score = calculateEntryScore(task);
+      return <details className="task" key={task.id}>
+        <summary>
+          <div><strong>{task.taskName}</strong><small>{task.taskDate} · {task.taskType}{admin && ' · ' + names.get(task.userId)}</small></div>
+          <span>{status(task)} · {task.updatedAt && !score.excluded ? score.netPoints + ' / ' + task.maxPoints + ' pts' : '—'}</span>
+        </summary>
+        <div className="task-content">
+          <p>Received {task.received} · Done {task.done} · Actual {task.actualMins} min · Allowed {task.allowedMins} min · Max {task.maxPoints} pts</p>
+          {!!task.updatedAt && <ol>{score.steps.map(step => <li key={step}>{step.replace(/^\d+\. /, '')}</li>)}</ol>}
+          <h3>Update progress</h3>
+          <ProgressForm key={'progress-' + task.revision} task={task} refresh={refresh} />
+          {admin && <><h3>Edit assignment</h3><TaskForm key={'edit-' + task.revision} task={task} refresh={refresh} /></>}
+        </div>
+      </details>;
+    })}
+  </section>;
+}
+
+function Dashboard({ user }) {
+  const params = new URLSearchParams(location.search);
+  const admin = user.role === 'Admin';
+  const employee = params.get('employee') || '';
+  const [period, setPeriod] = useState(employee ? 'Custom' : 'Weekly');
+  const [referenceDate, setReferenceDate] = useState(today);
+  const [customFrom, setCustomFrom] = useState(params.get('from') || startOf('Weekly', today()));
+  const [customTo, setCustomTo] = useState(params.get('to') || today());
+  const calendar = calendarPeriods.includes(period);
+  const [from, to] = calendar ? periodRange(period, referenceDate)
+    : [customFrom, period === 'From date to today' ? today() : customTo];
+  const [state, setState] = useState({});
+  const [version, setVersion] = useState(0);
+  const [tab, setTab] = useState('dashboard');
+  const refresh = () => setVersion(value => value + 1);
+  const query = new URLSearchParams({ from, to, ...(employee && { employee }) }).toString();
+
+  useEffect(() => {
+    if (!from || !to || from > to || (employee && !admin)) return;
+    let active = true;
+    api('data?' + query).then(data => {
+      if (active) setState({ query, data });
+    }).catch(error => {
+      if (active) setState({ query, error: error.message });
+    });
+    return () => { active = false; };
+  }, [query, version, from, to, employee, admin]);
+
+  if (employee && !admin) return <p role="alert">Admin access required.</p>;
+  const report = state.query === query ? state.data : null;
+  const person = report?.people.find(item => String(item.id) === employee);
+  const personal = report && summary(report.tasks, report.audits);
+  const navigation = [['dashboard', 'Dashboard'], ['tasks', 'Master sheet'], ['assign', 'Assign task'], ['people', 'Employees'], ['audits', 'Mistake audit']];
+  return <>
+    <div className="section-heading page-title">
+      <div><h1>{employee ? person?.name || 'Employee details' : admin ? 'Performance dashboard' : 'My work'}</h1>
+      <p className="muted">Shift 10:00 AM–6:30 PM IST</p></div>
+      {employee && <a href="./">Back to dashboard</a>}
+    </div>
+    {admin && !employee && <nav aria-label="Admin sections">{navigation.map(([id, name]) =>
+      <button key={id} className={tab === id ? '' : 'secondary'} onClick={() => setTab(id)}>{name}</button>
+    )}</nav>}
+    <section className="toolbar panel" aria-label="Date filters">
+      <Select label="Period" value={period} onChange={event => {
+        setCustomFrom(from);
+        setCustomTo(to);
+        setPeriod(event.target.value);
+      }}>
+        {[...calendarPeriods, 'From date to today', 'Custom'].map(option => <option key={option}>{option}</option>)}
+      </Select>
+      {calendar ? <>
+        <Input label={period === 'Daily' ? 'Date' : 'Date within period'} type="date" value={referenceDate}
+          onChange={event => setReferenceDate(event.target.value)} />
+        {from && from !== to && <span className="period-dates">{from} to {to}</span>}
+      </> : <>
+        <Input label="From date" type="date" value={from} onChange={event => setCustomFrom(event.target.value)} />
+        <Input label="To date" type="date" value={to} disabled={period === 'From date to today'}
+          onChange={event => setCustomTo(event.target.value)} />
+      </>}
+      <button className="secondary" onClick={refresh}>Refresh</button>
+    </section>
+    {(!from || !to || from > to) ? <p role="alert">Select a valid date range.</p> : !report ?
+      <p role={state.query === query && state.error ? 'alert' : 'status'}>{(state.query === query && state.error) || 'Loading performance…'}</p> : <>
+        {admin && !employee && tab === 'dashboard' && <Reports data={report} from={from} to={to} />}
+        {(!admin || employee) && <section className="panel">
+          <h2>Performance for selected dates</h2>
+          <dl className="metrics">
+            <div><dt>Performance</dt><dd>{pct(personal.percent)}</dd></div>
+            <div><dt>Net / Max points</dt><dd>{personal.net} / {personal.max}</dd></div>
+            <div><dt>Tasks updated</dt><dd>{personal.updated} / {report.tasks.length}</dd></div>
+            <div><dt>Audit deduction</dt><dd>{personal.deduction}</dd></div>
+          </dl>
+        </section>}
+        {(!admin || employee || tab === 'tasks') && <TaskList data={report} admin={admin} refresh={refresh} />}
+        {admin && !employee && tab === 'assign' && <section className="panel"><h2>Assign an individual task</h2>
+          {report.people.length ? <TaskForm people={report.people} refresh={refresh} /> : <p>Create an employee account first.</p>}
+        </section>}
+        {admin && !employee && tab === 'people' && <section className="panel"><h2>Employee accounts</h2><PeopleForms people={report.people} refresh={refresh} /></section>}
+        {admin && !employee && tab === 'audits' && <section className="panel"><h2>Record audit deduction</h2>
+          {report.people.length ? <AuditForm people={report.people} refresh={refresh} /> : <p>Create an employee account first.</p>}
+        </section>}
+        {((admin && tab === 'audits') || employee || !admin) && <section className="panel"><h2>Audit deductions</h2>
+          {report.audits.length ? <ul>{report.audits.map(audit => <li key={audit.id}>
+            {audit.auditDate} · {audit.cycle} · {admin && report.people.find(person => person.id === audit.userId)?.name + ' · '}
+            {audit.description} · −{audit.penaltyPoints} pts
+          </li>)}</ul> : <p>No audit deductions in this period.</p>}
+        </section>}
+      </>}
+  </>;
+}
+
+export default function App() {
+  const [user, setUser] = useState(undefined);
+  const [error, setError] = useState('');
+  useEffect(() => { api('me').then(setUser).catch(failure => setError(failure.message)); }, []);
+  async function logout() {
+    try {
+      await api('logout', 'POST');
+      setUser(null);
+      setError('');
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+  return <>
+    <header><div className="shell header-content"><div className="brand"><b>GMS</b><span>MR ENGINEERS</span></div>
+      {user && <div className="account"><span>{user.name} · {user.role}</span>{!user.temporary && <button className="secondary" onClick={logout}>Sign out</button>}</div>}
+    </div></header>
+    <main className="shell">
+      {error && <p className="error" role="alert">{error}</p>}
+      {user === undefined ? (!error && <p>Loading…</p>) : !user || user.temporary ?
+        <Login key={user?.id || 'login'} user={user} setUser={setUser} logout={logout} /> : <Dashboard key={user.id} user={user} />}
+    </main>
+  </>;
+}
